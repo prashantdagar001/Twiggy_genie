@@ -25,9 +25,10 @@ export async function startApp() {
     const token = await evalToken({ diet: 'nonveg', allergens: [], city: 'Bengaluru', ...profile });
     const client = new Client({ name: 'test', version: '1' });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    await client.listTools(); // as real clients do; it also turns on output validation in the SDK
     const call = async (name: string, args: Record<string, unknown> = {}) => {
       const result = await client.callTool({ name, arguments: args });
-      const data = result.structuredContent as any;
+      const data = (result.structuredContent ?? JSON.parse((result.content as { text: string }[])[0]!.text)) as any;
       return { ok: !result.isError, data, code: data?.error?.code as string | undefined };
     };
     return { client, token, call };

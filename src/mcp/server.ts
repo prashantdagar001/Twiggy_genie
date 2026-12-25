@@ -59,7 +59,8 @@ async function run(work: () => Promise<Record<string, unknown>>): Promise<CallTo
     const body = error instanceof DomainError
       ? { error: { code: error.code, message: error.message, ...error.details } }
       : { error: { code: 'INTERNAL', message: 'Something went wrong on our side. Nothing was ordered.' } };
-    return { isError: true, structuredContent: body, content: [{ type: 'text', text: JSON.stringify(body) }] };
+    // Text only: clients check structuredContent against the output schema and would reject an error object.
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] };
   }
 }
 
