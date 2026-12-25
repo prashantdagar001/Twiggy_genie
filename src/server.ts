@@ -1,3 +1,5 @@
+import { createLlm } from './agent/llm.ts';
+import { chatRoutes } from './agent/routes.ts';
 import { config } from './config.ts';
 import { connectPglite, connectPostgres } from './db/db.ts';
 import { setupDatabase } from './db/setup.ts';
@@ -9,7 +11,9 @@ const db = config.databaseUrl ? connectPostgres(config.databaseUrl) : await conn
 await setupDatabase(db);
 const services = createServices(db);
 const stopSimulator = services.orders.startSimulator();
-const server = createApp(services).listen(config.port, () => console.log(`Twiggy is listening on http://localhost:${config.port}`));
+const llm = createLlm();
+if (!llm) console.warn('Genie is off: set LLM_API_KEY and LLM_MODEL. The API and MCP server work without them.');
+const server = createApp(services, chatRoutes(services, llm)).listen(config.port, () => console.log(`Twiggy is listening on http://localhost:${config.port}`));
 
 const shutdown = () => {
   stopSimulator();

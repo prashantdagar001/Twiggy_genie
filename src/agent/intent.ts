@@ -1,0 +1,50 @@
+import { allergensInText, type Allergen, type Diet } from '../domain/safety.ts';
+
+const YES = new Set('yes y yeah yep yup ok okay sure confirm confirmed haan han haa ji theek thik bilkul proceed ahead order place kardo'.split(' '));
+const YES_FILLER = new Set('go it the this that my please now is hai kar karo do de dijiye and looks good great perfect fine all right i'.split(' '));
+
+/**
+ * True only for a plain yes ("yes", "haan, order kar do"). One word outside the list ("yes but make it two",
+ * "ok, is it spicy?") makes it false and the message goes to the model instead: a missed yes costs one more
+ * question, a wrong yes costs an order.
+ */
+export function isPlainYes(text: string): boolean {
+  if (text.includes('?')) return false;
+  const words = text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+  return words.length > 0 && words.length <= 8 && words.every((w) => YES.has(w) || YES_FILLER.has(w)) && words.some((w) => YES.has(w));
+}
+
+export interface StatedLimits {
+  avoid_allergens: Allergen[];
+  diet?: Diet;
+  max_total?: number;
+  max_eta_minutes?: number;
+}
+
+const AMOUNT = String.raw`(?:₹|rs\.?|inr)?\s*(\d[\d,]*)(?!\s*(?:min|hour|km|star))`;
+const BUDGET = [
+  new RegExp(String.raw`\b(?:under|below|within|less than|at most|upto|up to|max(?:imum)?|budget(?: is| of)?)\s*${AMOUNT}\b`, 'i'),
+  new RegExp(String.raw`(?:₹|rs\.?|\b)\s*(\d[\d,]*)\s*(?:rupees |rs )?(?:se kam|ke andar|tak|max)\b`, 'i'),
+];
+const MINUTES = /\b(?:in|within|under|less than|before)\s+(\d{1,3})\s*(?:min|mins|minutes)\b|\b(\d{1,3})\s*(?:min|mins|minutes)\s*(?:mein|me|tak|max)\b/i;
+
+/** Hard limits in the user's own words. Read in code so that they hold even if the model overlooks them. */
+export function statedLimits(text: string): StatedLimits {
+  const limits: StatedLimits = { avoid_allergens: allergensInText(text) };
+  if (/\bjain\b/i.test(text) && !/\b(?:not|non)[ -]jain\b/i.test(text)) limits.diet = 'jain';
+  else if (/\b(?:i am|i'm|im|main|pure|only|strictly)\s+(?:a\s+)?(?:pure\s+)?veg(?:etarian)?\b|\ba vegetarian\b/i.test(text)) limits.diet = 'veg';
+  const amount = BUDGET.map((re) => re.exec(text)?.[1]).find(Boolean);
+  if (amount) limits.max_total = Number(amount.replaceAll(',', ''));
+  const minutes = MINUTES.exec(text);
+  if (minutes) limits.max_eta_minutes = Number(minutes[1] ?? minutes[2]);
+  return limits;
+}
+
+export function mergeLimits(previous: StatedLimits | undefined, next: StatedLimits): StatedLimits {
+  return {
+    ...previous,
+    ...next,
+    diet: previous?.diet === 'jain' ? 'jain' : (next.diet ?? previous?.diet),
+    avoid_allergens: [...new Set([...(previous?.avoid_allergens ?? []), ...next.avoid_allergens])],
+  };
+}
