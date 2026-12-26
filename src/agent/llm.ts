@@ -17,17 +17,22 @@ export type Llm = (messages: Message[], tools: Tool[], onText: (delta: string) =
 export function createLlm(): Llm | undefined {
   const { apiKey, baseUrl, models } = config.llm;
   if (!apiKey || !models.length) return undefined;
-  const client = new OpenAI({ apiKey, baseURL: baseUrl, maxRetries: 3, timeout: 60_000 });
+  // Short, because a stuck or overloaded model should hand over to the next one while the user is still waiting.
+  const client = new OpenAI({ apiKey, baseURL: baseUrl, timeout: 20_000 });
+  /** Models that are rate limited or down, and when to try them first again. */
+  const resting = new Map<string, number>();
 
   return async (messages, tools, onText) => {
     let lastError: unknown;
-    for (const model of models) {
+    const isResting = (model: string) => (resting.get(model) ?? 0) > Date.now();
+    const order = [...models.filter((m) => !isResting(m)), ...models.filter(isResting)];
+    for (const [i, model] of order.entries()) {
       const reply: Reply = { text: '', toolCalls: [], usage: { input: 0, output: 0 } };
       try {
         const stream = await client.chat.completions.create({
           model, messages, temperature: 0.2, stream: true, stream_options: { include_usage: true },
           ...(tools.length ? { tools } : {}),
-        });
+        }, { maxRetries: i < order.length - 1 ? 0 : 2 });
         const slots = new Map<number, ToolCall>();
         for await (const chunk of stream) {
           if (chunk.usage) reply.usage = { input: chunk.usage.prompt_tokens, output: chunk.usage.completion_tokens };
@@ -56,7 +61,8 @@ export function createLlm(): Llm | undefined {
         lastError = error;
         // Once the user has seen text, starting over with another model would repeat it.
         if (reply.text) break;
-        console.warn(`Model ${model} failed:`, error instanceof Error ? error.message : error);
+        resting.set(model, Date.now() + 30_000);
+        console.warn(`Model ${model} failed, resting it for 30 s:`, String(error instanceof Error ? error.message : error).slice(0, 160));
       }
     }
     throw lastError;

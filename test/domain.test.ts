@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { connectPglite, type Db } from '../src/db/db.ts';
+import type { Db } from '../src/db/db.ts';
+import { testDatabase } from './helpers.ts';
 import { setupDatabase } from '../src/db/setup.ts';
 import { travelMinutes } from '../src/domain/geo.ts';
 import { allergensInText, normaliseAllergens, type Diet } from '../src/domain/safety.ts';
@@ -10,7 +11,7 @@ import { createServices, type Services } from '../src/services.ts';
 let db: Db;
 let services: Services;
 before(async () => {
-  db = await connectPglite();
+  db = await testDatabase();
   await setupDatabase(db);
   await setupDatabase(db); // seeding twice must be harmless
   services = createServices(db);
@@ -43,6 +44,12 @@ test('search says why nothing can be offered', async () => {
   const biryani = await services.catalogue.search(await newUser('nonveg', 'Delhi'), { query: 'chicken biryanis' });
   assert.equal(biryani.exact_match, false);
   assert.match(biryani.note, /closest/);
+});
+
+test('suggestions name only dishes the user may have in their city', async () => {
+  const names = await services.catalogue.dishNames(await services.users.create({ diet: 'veg', allergens: ['peanut'], city: 'Bengaluru' }));
+  assert.ok(names.includes('Masala Dosa'));
+  for (const name of ['Peanut Chikki', 'Butter Chicken', 'Egg Fried Rice', 'Samosa']) assert.ok(!names.includes(name), name);
 });
 
 test('search understands restaurant names', async () => {

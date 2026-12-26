@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'no
 import { promisify } from 'node:util';
 import type { Db } from '../db/db.ts';
 import { DomainError } from './errors.ts';
+import type { GoogleIdentity } from './google.ts';
 import { CITIES, resolveCity } from './geo.ts';
 import { normaliseAllergens, type Allergen, type Diet } from './safety.ts';
 
@@ -16,6 +17,7 @@ export interface User {
   diet: Diet;
   allergens: Allergen[];
   budget: number | null;
+  phone: string | null;
 }
 
 export interface ProfileInput {
@@ -27,9 +29,10 @@ export interface ProfileInput {
   diet: Diet;
   allergens: string[];
   budget?: number | null;
+  phone?: string | null;
 }
 
-const COLUMNS = 'id, email, name, city, address, lat, lng, diet, allergens, budget';
+const COLUMNS = 'id, email, name, city, address, lat, lng, diet, allergens, budget, phone';
 const TOKEN_DAYS = { session: 7, mcp: 90, eval: 7 } as const;
 
 const derive = promisify(scrypt) as (password: string, salt: Buffer, length: number) => Promise<Buffer>;
@@ -61,14 +64,14 @@ export class Users {
     this.db = db;
   }
 
-  async create(profile: ProfileInput, credentials?: { email: string; password: string }): Promise<User> {
+  async create(profile: ProfileInput, credentials?: { email: string; password?: string; googleSub?: string }): Promise<User> {
     const where = location(profile);
     const rows = await this.db.query<User>(
-      `INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens, budget)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (email) DO NOTHING RETURNING ${COLUMNS}`,
-      [randomUUID(), credentials?.email.trim().toLowerCase() ?? null, credentials ? await hashPassword(credentials.password) : null,
+      `INSERT INTO users (id, email, password_hash, name, city, address, lat, lng, diet, allergens, budget, phone, google_sub)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (email) DO NOTHING RETURNING ${COLUMNS}`,
+      [randomUUID(), credentials?.email.trim().toLowerCase() ?? null, credentials?.password ? await hashPassword(credentials.password) : null,
         profile.name?.trim() || 'Guest', where.city, where.address, where.lat, where.lng, profile.diet,
-        normaliseAllergens(profile.allergens), profile.budget ?? null],
+        normaliseAllergens(profile.allergens), profile.budget ?? null, profile.phone ?? null, credentials?.googleSub ?? null],
     );
     if (!rows[0]) throw new DomainError('EMAIL_TAKEN', 'An account with this email already exists.', {}, 409);
     return rows[0];
@@ -83,13 +86,34 @@ export class Users {
     return user;
   }
 
+  /** Returns undefined for a newcomer who still has to give a city, diet and allergies. */
+  async withGoogle(google: GoogleIdentity, profile?: ProfileInput): Promise<{ user: User; claimed: boolean } | undefined> {
+    const [known] = await this.db.query<User>(`SELECT ${COLUMNS} FROM users WHERE google_sub = $1`, [google.sub]);
+    if (known) return { user: known, claimed: false };
+
+    const [sameEmail] = await this.db.query('SELECT 1 FROM users WHERE email = $1', [google.email]);
+    if (sameEmail) {
+      if (!google.ownsEmail) throw new DomainError('USE_PASSWORD', 'This email already has an account. Log in with its password.', {}, 409);
+      // Password sign-ups are not verified, so someone else may have made this account. The proven owner takes it over
+      // and every earlier way in is closed.
+      const [user] = await this.db.query<User>(
+        `WITH owner AS (UPDATE users SET google_sub = $1, password_hash = NULL WHERE email = $2 AND google_sub IS NULL RETURNING ${COLUMNS}),
+           no_tokens AS (DELETE FROM tokens WHERE user_id IN (SELECT id FROM owner)),
+           no_chat AS (DELETE FROM chats WHERE user_id IN (SELECT id FROM owner))
+         SELECT * FROM owner`, [google.sub, google.email]);
+      if (!user) throw new DomainError('EMAIL_TAKEN', 'This email belongs to another Google account.', {}, 409);
+      return { user, claimed: true };
+    }
+    return profile && { user: await this.create(profile, { email: google.email, googleSub: google.sub }), claimed: false };
+  }
+
   async updateProfile(userId: string, profile: ProfileInput): Promise<User> {
     const where = location(profile);
     const [user] = await this.db.query<User>(
-      `UPDATE users SET name = $2, city = $3, address = $4, lat = $5, lng = $6, diet = $7, allergens = $8, budget = $9
+      `UPDATE users SET name = $2, city = $3, address = $4, lat = $5, lng = $6, diet = $7, allergens = $8, budget = $9, phone = $10
        WHERE id = $1 RETURNING ${COLUMNS}`,
       [userId, profile.name?.trim() || 'Guest', where.city, where.address, where.lat, where.lng, profile.diet,
-        normaliseAllergens(profile.allergens), profile.budget ?? null],
+        normaliseAllergens(profile.allergens), profile.budget ?? null, profile.phone ?? null],
     );
     return user!;
   }

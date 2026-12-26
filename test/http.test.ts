@@ -36,8 +36,11 @@ test('a new MCP token replaces the old one', async () => {
   const session = { cookie: signup.headers.get('set-cookie')!.split(';')[0]! };
   const issue = async () => ((await (await send('/api/me/mcp-token', 'POST', undefined, session)).json()) as { token: string }).token;
   const [old, fresh] = [await issue(), await issue()];
-  assert.equal((await send('/api/me', 'GET', undefined, { Authorization: `Bearer ${old}` })).status, 401);
-  assert.equal((await send('/api/me', 'GET', undefined, { Authorization: `Bearer ${fresh}` })).status, 200);
+  assert.equal((await send('/api/cart', 'GET', undefined, { Authorization: `Bearer ${old}` })).status, 401);
+  const assistant = { Authorization: `Bearer ${fresh}` };
+  assert.equal((await send('/api/cart', 'GET', undefined, assistant)).status, 200);
+  assert.equal((await send('/api/me', 'GET', undefined, assistant)).status, 401, 'an assistant must not read the phone number');
+  assert.equal((await send('/api/me', 'PUT', { ...account('b@example.com'), allergens: [] }, assistant)).status, 401, 'or remove an allergy');
 });
 
 test('the eval token endpoint follows the contract and refuses unsafe profiles', async () => {
@@ -46,6 +49,20 @@ test('the eval token endpoint follows the contract and refuses unsafe profiles',
   assert.equal((await send('/api/eval/token', 'POST', { diet: 'veg', allergens: ['mustard'], city: 'Pune' })).status, 400);
   assert.equal((await send('/api/eval/token', 'POST', { diet: 'vegan', allergens: [], city: 'Pune' })).status, 400);
   assert.equal((await send('/api/eval/token', 'POST', { diet: 'veg', allergens: [], city: 'Paris' })).status, 400);
+});
+
+test('favourites and order history belong to one user', async () => {
+  const [mine, other] = await Promise.all([1, 2].map(async () => ({ Authorization: `Bearer ${await app.evalToken({ diet: 'veg', allergens: ['peanut'], city: 'Bengaluru' })}` })));
+  const get = async (path: string, auth: Record<string, string>) => (await (await send(path, 'GET', undefined, auth)).json()) as any;
+  assert.equal((await send('/api/favourites/D0001', 'PUT', undefined, mine)).status, 204);
+  assert.equal((await send('/api/favourites/D0010', 'PUT', undefined, mine)).status, 204);
+  assert.equal((await send('/api/favourites/D9999', 'PUT', undefined, mine)).status, 404);
+  const { dishes } = await get('/api/favourites', mine!);
+  assert.deepEqual(dishes.map((d: any) => [d.dish_id, d.can_order]).sort(), [['D0001', true], ['D0010', false]]); // D0010 contains peanut
+  assert.equal((await get('/api/favourites', other!)).dishes.length, 0);
+  await send('/api/favourites/D0001', 'DELETE', undefined, mine);
+  assert.equal((await get('/api/favourites', mine!)).dishes.length, 1);
+  assert.deepEqual(await get('/api/orders', mine!), { orders: [] });
 });
 
 test('the REST API works end to end and hides internals', async () => {

@@ -5,16 +5,19 @@ import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { config } from '../config.ts';
 import { DomainError } from '../domain/errors.ts';
+import type { GoogleSignIn } from '../domain/google.ts';
 import type { User } from '../domain/users.ts';
 import { mcpRoutes } from '../mcp/route.ts';
 import type { Services } from '../services.ts';
-import { cartItemSchema, evalSchema, loginSchema, placeSchema, profileSchema, quantitySchema, searchQuerySchema, signupSchema } from './schemas.ts';
+import { cookieValue, requireSameOrigin } from './cookies.ts';
+import { groupRoutes } from './groups.ts';
+import { eventStream } from './sse.ts';
+import { cartItemSchema, evalSchema, googleSchema, loginSchema, placeSchema, profileSchema, quantitySchema, searchQuerySchema, signupSchema } from './schemas.ts';
 
 const COOKIE = 'twiggy_session';
 const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: config.production, path: '/' } as const;
 
-const sessionToken = (req: Request) =>
-  req.headers.cookie?.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
+const sessionToken = (req: Request) => cookieValue(req, COOKIE);
 export const bearerToken = (req: Request) => /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
 
 export const currentUser = (res: Response): User => res.locals.user;
@@ -24,28 +27,26 @@ const limiter = (perMinute: number) => rateLimit({
 });
 
 /** The web app signs in with a cookie; scripts may use a bearer token instead. */
-export const requireUser = ({ users }: Services) => async (req: Request, res: Response, next: NextFunction) => {
+export const requireUser = ({ users }: Services, bearerKinds: ('session' | 'mcp' | 'eval')[] = ['session', 'mcp', 'eval']) => async (req: Request, res: Response, next: NextFunction) => {
   const cookie = sessionToken(req);
   const bearer = bearerToken(req);
-  // A cookie is sent by the browser on its own, so cookie-authenticated writes must come from our own pages.
-  if (!bearer && !['GET', 'HEAD'].includes(req.method) && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
-    throw new DomainError('BAD_ORIGIN', 'Cross-site request refused.', {}, 403);
-  }
-  const user = bearer ? await users.byToken(bearer, ['session', 'mcp', 'eval']) : cookie ? await users.byToken(cookie, ['session']) : undefined;
+  if (!bearer && !['GET', 'HEAD'].includes(req.method)) requireSameOrigin(req, res, () => {});
+  const user = bearer ? await users.byToken(bearer, bearerKinds) : cookie ? await users.byToken(cookie, ['session']) : undefined;
   if (!user) throw new DomainError('UNAUTHENTICATED', 'Log in first.', {}, 401);
   res.locals.user = user;
   next();
 };
 
-export function createApp(services: Services, extraRoutes?: (app: express.Express) => void) {
+export function createApp(services: Services, extraRoutes?: (app: express.Express) => void, google?: GoogleSignIn) {
   const { users, catalogue, orders, db } = services;
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.set({
-      'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
-      'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+      'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', // Google's button checks which site it is on, so it needs to see our origin (never the path).
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/ wss://generativelanguage.googleapis.com; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; frame-ancestors 'none'",
     });
     next();
   });
@@ -58,9 +59,11 @@ export function createApp(services: Services, extraRoutes?: (app: express.Expres
   app.use(mcpRoutes(services));
 
   const auth = requireUser(services);
-  const signIn = async (res: Response, user: User, status = 200) => {
+  /** Assistants connected over MCP may order, but not read or change the profile that keeps the user safe. */
+  const ownerOnly = requireUser(services, ['session', 'eval']);
+  const signIn = async (res: Response, user: User, status = 200, extra: object = {}) => {
     res.cookie(COOKIE, await users.issueToken(user.id, 'session'), { ...cookieOptions, maxAge: 7 * 86_400_000 });
-    res.status(status).json({ user });
+    res.status(status).json({ user, ...extra });
   };
 
   app.post('/api/eval/token', limiter(300), async (req, res) => {
@@ -76,15 +79,24 @@ export function createApp(services: Services, extraRoutes?: (app: express.Expres
     const { email, password } = loginSchema.parse(req.body);
     await signIn(res, await users.login(email, password));
   });
+  app.get('/api/config', (_req, res) => res.json({ google_client_id: google?.clientId ?? null }));
+  app.post('/api/auth/google', limiter(20), async (req, res) => {
+    if (!google) throw new DomainError('GOOGLE_NOT_CONFIGURED', 'Google sign-in is not set up here.', {}, 503);
+    const { credential, profile } = googleSchema.parse(req.body);
+    const identity = await google.verify(credential);
+    const result = await users.withGoogle(identity, profile);
+    if (!result) return void res.json({ needs_profile: true, name: identity.name, email: identity.email });
+    await signIn(res, result.user, 200, { review_profile: result.claimed });
+  });
   app.post('/api/auth/logout', auth, async (req, res) => {
     const token = sessionToken(req);
     if (token) await users.revokeToken(token);
     res.clearCookie(COOKIE, cookieOptions).status(204).end();
   });
 
-  app.get('/api/me', auth, (_req, res) => res.json({ user: currentUser(res) }));
-  app.put('/api/me', auth, async (req, res) => res.json({ user: await users.updateProfile(currentUser(res).id, profileSchema.parse(req.body)) }));
-  app.post('/api/me/mcp-token', auth, async (_req, res) => {
+  app.get('/api/me', ownerOnly, (_req, res) => res.json({ user: currentUser(res) }));
+  app.put('/api/me', ownerOnly, async (req, res) => res.json({ user: await users.updateProfile(currentUser(res).id, profileSchema.parse(req.body)) }));
+  app.post('/api/me/mcp-token', ownerOnly, async (_req, res) => {
     await users.revokeKind(currentUser(res).id, 'mcp');
     res.status(201).json({ token: await users.issueToken(currentUser(res).id, 'mcp') });
   });
@@ -106,24 +118,28 @@ export function createApp(services: Services, extraRoutes?: (app: express.Expres
   app.post('/api/cart/preview', auth, async (_req, res) => res.json(await orders.preview(currentUser(res))));
 
   app.post('/api/orders', auth, async (req, res) => res.status(201).json(await orders.place(currentUser(res), placeSchema.parse(req.body).confirmation_id)));
+  app.get('/api/favourites', auth, async (_req, res) => res.json(await catalogue.favourites(currentUser(res))));
+  for (const [method, on] of [['put', true], ['delete', false]] as const) {
+    app[method]('/api/favourites/:dishId', auth, async (req, res) => {
+      await catalogue.setFavourite(currentUser(res), String(req.params.dishId), on);
+      res.status(204).end();
+    });
+  }
+
+  app.get('/api/orders', auth, async (_req, res) => res.json(await orders.history(currentUser(res))));
   app.get('/api/orders/latest', auth, async (_req, res) => res.json(await orders.track(currentUser(res))));
   app.get('/api/orders/:id', auth, async (req, res) => res.json(await orders.track(currentUser(res), String(req.params.id))));
   app.post('/api/orders/:id/cancel', auth, async (req, res) => res.json(await orders.cancel(currentUser(res), String(req.params.id))));
 
-  /** Pushes every status change of this user's orders. */
+  groupRoutes(app, services, auth, limiter(240));
+
+  /** Pushes every status change of this user's orders, and changes friends make to their group order. */
   app.get('/api/events', auth, (_req, res) => {
     const user = currentUser(res);
-    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
-    res.write(': connected\n\n');
-    const send = (event: { orderId: string; userId: string; status: string }) => {
-      if (event.userId === user.id) res.write(`data: ${JSON.stringify({ order_id: event.orderId, status: event.status })}\n\n`);
-    };
-    const heartbeat = setInterval(() => res.write(': ping\n\n'), 25_000);
-    orders.events.on('status', send);
-    res.on('close', () => {
-      clearInterval(heartbeat);
-      orders.events.off('status', send);
-    });
+    const onStatus = (e: { orderId: string; userId: string; status: string }) => { if (e.userId === user.id) send({ order_id: e.orderId, status: e.status }); };
+    const onGroup = (e: { hostId: string }) => { if (e.hostId === user.id) send({ group: true }); };
+    const send = eventStream(res, () => orders.events.off('status', onStatus).off('group', onGroup));
+    orders.events.on('status', onStatus).on('group', onGroup);
   });
 
   extraRoutes?.(app);

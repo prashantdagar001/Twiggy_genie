@@ -3,6 +3,7 @@ import { chatRoutes } from './agent/routes.ts';
 import { config } from './config.ts';
 import { connectPglite, connectPostgres } from './db/db.ts';
 import { setupDatabase } from './db/setup.ts';
+import { createGoogleSignIn } from './domain/google.ts';
 import { createApp } from './http/app.ts';
 import { createServices } from './services.ts';
 
@@ -13,7 +14,7 @@ const services = createServices(db);
 const stopSimulator = services.orders.startSimulator();
 const llm = createLlm();
 if (!llm) console.warn('Genie is off: set LLM_API_KEY and LLM_MODEL. The API and MCP server work without them.');
-const server = createApp(services, chatRoutes(services, llm)).listen(config.port, () => console.log(`Twiggy is listening on http://localhost:${config.port}`));
+const server = createApp(services, chatRoutes(services, llm), config.googleClientId ? createGoogleSignIn(config.googleClientId) : undefined).listen(config.port, () => console.log(`Twiggy is listening on http://localhost:${config.port}`));
 
 const shutdown = () => {
   stopSimulator();

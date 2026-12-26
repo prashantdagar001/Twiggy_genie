@@ -2,20 +2,36 @@ import type { Express } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { DomainError } from '../domain/errors.ts';
+import { weatherIn } from '../domain/weather.ts';
 import { currentUser, requireUser } from '../http/app.ts';
 import type { Services } from '../services.ts';
 import { Genie, type GenieEvent } from './genie.ts';
+import { voice } from './voice.ts';
 import type { Llm } from './llm.ts';
 
 export const chatRoutes = (services: Services, llm: Llm | undefined) => (app: Express) => {
-  const genie = llm && new Genie(services, llm);
+  const genie = llm && new Genie(services, llm, weatherIn);
   const auth = requireUser(services);
   const limiter = rateLimit({ windowMs: 60_000, limit: 20, keyGenerator: (_req, res) => currentUser(res as never).id, standardHeaders: 'draft-7', legacyHeaders: false });
+
+  app.get('/api/weather', auth, async (_req, res) => res.json({ weather: await weatherIn(currentUser(res).city) ?? null }));
+
+  const voiceLimiter = rateLimit({ windowMs: 60_000, limit: 15, keyGenerator: (_req, res) => currentUser(res as never).id, standardHeaders: 'draft-7', legacyHeaders: false });
+  app.post('/api/voice/session', auth, voiceLimiter, async (_req, res) => {
+    if (!voice.available) throw new DomainError('VOICE_NOT_CONFIGURED', 'Voice is not set up here. Type your order instead.', {}, 503);
+    res.json(await voice.session());
+  });
+  app.post('/api/voice/speech', auth, voiceLimiter, async (req, res) => {
+    const { text } = z.object({ text: z.string().trim().min(1).max(1000) }).parse(req.body);
+    if (!voice.available) throw new DomainError('VOICE_NOT_CONFIGURED', 'Voice is not set up here.', {}, 503);
+    res.type('audio/wav').send(await voice.speech(text));
+  });
 
   app.get('/api/chat', auth, async (_req, res) => {
     const chat = genie ? await genie.load(currentUser(res).id) : { messages: [], state: {} };
     res.json({
       ready: !!genie,
+      voice: voice.available,
       awaiting_yes: !!chat.state.pending,
       messages: chat.messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content).map((m) => ({ role: m.role, text: m.content })),
     });

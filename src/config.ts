@@ -15,6 +15,10 @@ export const config = {
   /** 1 = real demo pace (about 3 minutes door to door); higher is faster. */
   simSpeed: num('SIM_SPEED', 1),
   confirmationTtlSeconds: num('CONFIRMATION_TTL_SECONDS', 600),
+  /** Turns on "Continue with Google". Public by design: every visitor's browser sees it. */
+  googleClientId: process.env.GOOGLE_CLIENT_ID ?? '',
+  /** Speech in and out runs on Gemini. The chat key is reused when the chat itself runs on Gemini. */
+  voiceApiKey: process.env.GEMINI_API_KEY || (/googleapis\.com/.test(process.env.LLM_BASE_URL ?? 'googleapis.com') ? process.env.LLM_API_KEY ?? '' : ''),
   llm: {
     baseUrl: process.env.LLM_BASE_URL ?? 'https://generativelanguage.googleapis.com/v1beta/openai/',
     apiKey: process.env.LLM_API_KEY ?? '',

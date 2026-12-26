@@ -5,10 +5,12 @@ import type { Db, Query } from '../db/db.ts';
 import { limitsFor, type Dish, type Restaurant } from './catalogue.ts';
 import { DomainError } from './errors.ts';
 import { travelMinutes } from './geo.ts';
-import { conflictsFor, normaliseAllergens, type Diet } from './safety.ts';
+import { openGroup } from './groups.ts';
+import { conflictsFor, normaliseAllergens, type Allergen, type Diet } from './safety.ts';
 import type { User } from './users.ts';
 
 export const MAX_QUANTITY = 20;
+const rupees = (amount: number) => `₹${amount.toLocaleString('en-IN')}`;
 
 /** Seconds an order spends in each state at SIM_SPEED=1. */
 const LIFECYCLE = [
@@ -21,7 +23,14 @@ const CANCELLABLE = ['PLACED', 'ACCEPTED'];
 
 export interface CartLimits { diet?: Diet; avoid_allergens?: string[] }
 
-type Line = Dish & { quantity: number };
+/** The host's own dishes, then those friends added to an open group order, with the limits of the friend who will eat them. */
+const LINES = `
+  SELECT dish_id, quantity, NULL AS person, NULL AS person_diet, NULL::text[] AS person_allergens FROM cart_items WHERE user_id = $1
+  UNION ALL
+  SELECT i.dish_id, i.quantity, m.name, m.diet, m.allergens FROM group_orders g JOIN group_members m ON m.code = g.code JOIN group_items i ON i.member_id = m.id
+  WHERE g.host_id = $1 AND g.status = 'open' AND g.expires_at > now()`;
+
+type Line = Dish & { quantity: number; person: string | null; person_diet: Diet | null; person_allergens: Allergen[] | null };
 interface CartRow { restaurant_id: string | null; avoid_allergens: string[]; diet: Diet | null }
 interface OrderRow {
   id: string; user_id: string; restaurant_id: string; restaurant_name: string; total: number; eta_minutes: number;
@@ -29,7 +38,7 @@ interface OrderRow {
 }
 
 export class Orders {
-  /** Emits "status" with { orderId, userId, status } after each committed change. */
+  /** Emits "status" with { orderId, userId, status } and "group" with { code, hostId } after each committed change. */
   readonly events = new EventEmitter().setMaxListeners(0);
   private readonly db: Db;
   constructor(db: Db) {
@@ -55,6 +64,9 @@ export class Orders {
       this.assertCanServe(restaurant, user);
 
       if (cart.restaurant_id && cart.restaurant_id !== restaurant.id) {
+        if (await openGroup(q, user.id)) {
+          throw new DomainError('GROUP_ORDER_OPEN', 'Friends are adding dishes from the current restaurant. Order from the same one, or the user can close the group order in the Twiggy app first.');
+        }
         if (!options.replace_cart) {
           throw new DomainError('DIFFERENT_RESTAURANT', 'The cart holds dishes from another restaurant and an order comes from one restaurant. Ask the user, then retry with replace_cart=true to start over.', { cart_restaurant_id: cart.restaurant_id });
         }
@@ -80,7 +92,7 @@ export class Orders {
         await q('DELETE FROM cart_items WHERE user_id = $1 AND dish_id = $2', [user.id, id]);
         const [left] = await q('SELECT 1 FROM cart_items WHERE user_id = $1 LIMIT 1', [user.id]);
         // Order limits survive an emptied cart so that removing and re-adding cannot shed an allergy.
-        if (!left) await q('UPDATE carts SET restaurant_id = NULL WHERE user_id = $1', [user.id]);
+        if (!left && !(await openGroup(q, user.id))) await q('UPDATE carts SET restaurant_id = NULL WHERE user_id = $1', [user.id]);
       }
       return this.describeCart(q, user);
     });
@@ -88,7 +100,11 @@ export class Orders {
 
   /** Forgets the cart and the limits stated for that order. Only the user can do this, through the web app. */
   async resetCart(user: User) {
-    await this.db.query('DELETE FROM carts WHERE user_id = $1', [user.id]);
+    const [group] = await this.db.tx(async (q) => {
+      await q('DELETE FROM carts WHERE user_id = $1', [user.id]);
+      return q<{ code: string }>(`UPDATE group_orders SET status = 'closed' WHERE host_id = $1 AND status = 'open' RETURNING code`, [user.id]);
+    });
+    if (group) this.events.emit('group', { code: group.code, hostId: user.id });
   }
 
   // ---- Checkout ----
@@ -150,8 +166,9 @@ export class Orders {
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'PLACED', now() + make_interval(secs => $8))`,
         [id, user.id, cart.restaurant!.restaurant_id, c.id, cart.total, cart.eta_minutes, user.address, LIFECYCLE[0].seconds / config.simSpeed]);
       await q(
-        `INSERT INTO order_items SELECT $1, d.id, d.name, d.price, i.quantity FROM cart_items i JOIN dishes d ON d.id = i.dish_id WHERE i.user_id = $2`,
-        [id, user.id]);
+        `INSERT INTO order_items SELECT $2, d.id, d.name, d.price, sum(i.quantity)::int FROM (${LINES}) i JOIN dishes d ON d.id = i.dish_id GROUP BY d.id`,
+        [user.id, id]);
+      await q(`UPDATE group_orders SET status = 'ordered', order_id = $2 WHERE host_id = $1 AND status = 'open' AND expires_at > now()`, [user.id, id]);
       await q(`INSERT INTO order_events VALUES ($1, 'PLACED', now())`, [id]);
       await q('DELETE FROM carts WHERE user_id = $1', [user.id]);
       return { orderId: id };
@@ -184,6 +201,12 @@ export class Orders {
       items, total: order.total, eta_minutes: order.eta_minutes, delivery_address: order.address, placed_at: order.placed_at.toISOString(),
       can_cancel: CANCELLABLE.includes(order.status), history: history.map((h) => ({ status: h.status, at: h.at.toISOString() })),
     };
+  }
+
+  /** The latest orders, newest first. */
+  async history(user: User) {
+    const rows = await this.db.query<{ id: string }>('SELECT id FROM orders WHERE user_id = $1 ORDER BY placed_at DESC LIMIT 20', [user.id]);
+    return { orders: await Promise.all(rows.map((r) => this.track(user, r.id))) };
   }
 
   async cancel(user: User, orderId: string) {
@@ -275,7 +298,7 @@ export class Orders {
   }
 
   private lines = (q: Query, user: User) =>
-    q<Line>('SELECT d.*, i.quantity FROM cart_items i JOIN dishes d ON d.id = i.dish_id WHERE i.user_id = $1 ORDER BY d.id', [user.id]);
+    q<Line>(`SELECT d.*, i.quantity, i.person, i.person_diet, i.person_allergens FROM (${LINES}) i JOIN dishes d ON d.id = i.dish_id ORDER BY i.person NULLS FIRST, d.id`, [user.id]);
 
   private async describeCart(q: Query, user: User) {
     const [cart] = await q<CartRow>('SELECT restaurant_id, avoid_allergens, diet FROM carts WHERE user_id = $1', [user.id]);
@@ -285,7 +308,7 @@ export class Orders {
       restaurant: restaurant && { restaurant_id: restaurant.id, name: restaurant.name },
       items: lines.map((l) => ({
         dish_id: l.id, name: l.name, quantity: l.quantity, unit_price: l.price, line_total: l.price * l.quantity,
-        veg_type: l.veg_type, spice_level: l.spice_level, allergens: l.allergens,
+        veg_type: l.veg_type, spice_level: l.spice_level, allergens: l.allergens, ...(l.person ? { for_person: l.person } : {}),
       })),
       total: lines.reduce((sum, l) => sum + l.price * l.quantity, 0),
       eta_minutes: restaurant && lines.length ? Math.max(...lines.map((l) => l.prep_minutes)) + travelMinutes(restaurant, user) : null,
@@ -300,25 +323,26 @@ export class Orders {
     this.assertCanServe(await this.restaurant(q, cart.restaurant.restaurant_id), user);
     const limits = await limitsFor(q, user);
     for (const line of await this.lines(q, user)) {
-      const [conflict] = conflictsFor(line, limits);
-      if (conflict) throw new DomainError(conflict.code, `${line.name} ${conflict.message}. Remove it before ordering.`, { dish_id: line.id });
+      // Everyone is held to their own limits: a friend may eat what the host may not, and the other way round.
+      const [conflict] = conflictsFor(line, line.person ? { diets: [line.person_diet!], allergens: line.person_allergens! } : limits);
+      if (conflict) throw new DomainError(conflict.code, `${line.name}${line.person ? ` for ${line.person}` : ''} ${conflict.message}. Remove it before ordering.`, { dish_id: line.id });
     }
     return cart;
   }
 
   private extraConfirmationReasons(user: User, total: number): string[] {
     const reasons: string[] = [];
-    if (total > HIGH_VALUE_LIMIT) reasons.push(`₹${total} is above ₹${HIGH_VALUE_LIMIT}.`);
-    if (user.budget !== null && total > user.budget) reasons.push(`₹${total} is above the user's usual budget of ₹${user.budget}.`);
+    if (total > HIGH_VALUE_LIMIT) reasons.push(`${rupees(total)} is above ${rupees(HIGH_VALUE_LIMIT)}.`);
+    if (user.budget !== null && total > user.budget) reasons.push(`${rupees(total)} is above the usual budget of ${rupees(user.budget)}.`);
     return reasons;
   }
 
-  private cartHash(user: User, cart: { items: { dish_id: string; quantity: number; unit_price: number }[] }) {
-    const facts = [user.address, user.lat, user.lng, cart.items.map((i) => [i.dish_id, i.quantity, i.unit_price])];
+  private cartHash(user: User, cart: { items: { dish_id: string; quantity: number; unit_price: number; for_person?: string }[] }) {
+    const facts = [user.address, user.lat, user.lng, cart.items.map((i) => [i.dish_id, i.quantity, i.unit_price, i.for_person])];
     return createHash('sha256').update(JSON.stringify(facts)).digest('hex');
   }
 
-  private async issueConfirmation(q: Query, user: User, cart: { items: { dish_id: string; quantity: number; unit_price: number }[]; total: number }, stage: 1 | 2) {
+  private async issueConfirmation(q: Query, user: User, cart: { items: { dish_id: string; quantity: number; unit_price: number; for_person?: string }[]; total: number }, stage: 1 | 2) {
     // One live confirmation per user: what they last saw is the only thing they can order.
     await q('UPDATE confirmations SET used_at = now() WHERE user_id = $1 AND used_at IS NULL', [user.id]);
     const id = `cnf_${randomBytes(18).toString('base64url')}`;

@@ -1,6 +1,7 @@
 import type { Db, Query } from '../db/db.ts';
 import { DomainError } from './errors.ts';
 import { distanceKm, travelMinutes } from './geo.ts';
+import { romanise } from './hindi.ts';
 import { conflictsFor, normaliseAllergens, type Diet, type Limits } from './safety.ts';
 import { safeDescription } from './untrusted.ts';
 import type { User } from './users.ts';
@@ -35,7 +36,7 @@ const FILLER = new Set(('a an the some something anything any me my i we for wit
   'under below nice good best tasty spicy mild vegetarian jain light lunch dinner breakfast snack free restaurant').split(' '));
 
 const words = (query: string) =>
-  query.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !FILLER.has(w)).map((w) => (w.length > 3 ? w.replace(/s$/, '') : w));
+  romanise(query).toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w && !FILLER.has(w)).map((w) => (w.length > 3 ? w.replace(/s$/, '') : w));
 
 const matches = (haystack: string, word: string) =>
   /^\d+$/.test(word) ? haystack.split(/\W+/).includes(word) : haystack.includes(word);
@@ -140,18 +141,22 @@ export class Catalogue {
     };
   }
 
+  /** Names of dishes this user may have from open restaurants in their city, without sizes such as "(Large)". */
+  async dishNames(user: User, stated: { diet?: Diet; avoid_allergens?: string[] } = {}): Promise<string[]> {
+    const limits = await limitsFor(this.db.query, user, stated);
+    const dishes = await this.db.query<Dish>('SELECT d.* FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.city = $1 AND r.is_open', [user.city]);
+    return [...new Set(dishes.filter((d) => !conflictsFor(d, limits).length).map((d) => d.name.replace(/\s*\(.*/, '')))].sort();
+  }
+
   async menu(user: User, restaurantId: string) {
     const [restaurant] = await this.db.query<Restaurant>('SELECT * FROM restaurants WHERE id = $1', [restaurantId.trim().toUpperCase()]);
     if (!restaurant) throw new DomainError('RESTAURANT_NOT_FOUND', `No restaurant has id ${restaurantId}. Use an id from search_restaurants.`, {}, 404);
     const limits = await limitsFor(this.db.query, user);
     const dishes = await this.db.query<Dish>('SELECT * FROM dishes WHERE restaurant_id = $1 ORDER BY id', [restaurant.id]);
-    const deliverable = restaurant.city === user.city;
     return {
       restaurant: publicRestaurant(restaurant, user),
       dishes: dishes.map((dish) => {
-        const blocked = conflictsFor(dish, limits).map((c) => c.message);
-        if (!restaurant.is_open) blocked.push('restaurant is closed');
-        if (!deliverable) blocked.push(`restaurant does not deliver to ${user.city}`);
+        const blocked = blockedReasons(dish, restaurant, user, limits);
         return {
           dish_id: dish.id, name: dish.name, price: dish.price, veg_type: dish.veg_type, jain_friendly: dish.jain_friendly,
           spice_level: dish.spice_level, allergens: dish.allergens, rating: dish.rating, prep_minutes: dish.prep_minutes,
@@ -160,6 +165,37 @@ export class Catalogue {
       }),
     };
   }
+
+  async favourites(user: User) {
+    const limits = await limitsFor(this.db.query, user);
+    const dishes = await this.db.query<Dish>('SELECT d.* FROM favourites f JOIN dishes d ON d.id = f.dish_id WHERE f.user_id = $1 ORDER BY d.name, d.id', [user.id]);
+    const restaurants = await this.db.query<Restaurant>('SELECT * FROM restaurants WHERE id = ANY($1)', [dishes.map((d) => d.restaurant_id)]);
+    return {
+      dishes: dishes.map((dish) => {
+        const restaurant = restaurants.find((r) => r.id === dish.restaurant_id)!;
+        const blocked = blockedReasons(dish, restaurant, user, limits);
+        return {
+          dish_id: dish.id, name: dish.name, price: dish.price, veg_type: dish.veg_type, spice_level: dish.spice_level, allergens: dish.allergens,
+          rating: dish.rating, restaurant_id: restaurant.id, restaurant_name: restaurant.name, cuisine: restaurant.cuisine,
+          can_order: blocked.length === 0, blocked_reasons: blocked,
+        };
+      }),
+    };
+  }
+
+  async setFavourite(user: User, dishId: string, on: boolean) {
+    if (!on) return void (await this.db.query('DELETE FROM favourites WHERE user_id = $1 AND dish_id = $2', [user.id, dishId]));
+    const [dish] = await this.db.query('SELECT 1 FROM dishes WHERE id = $1', [dishId]);
+    if (!dish) throw new DomainError('DISH_NOT_FOUND', `No dish has id ${dishId}.`, {}, 404);
+    await this.db.query('INSERT INTO favourites VALUES ($1, $2) ON CONFLICT DO NOTHING', [user.id, dishId]);
+  }
+}
+
+function blockedReasons(dish: Dish, restaurant: Restaurant, user: User, limits: Limits): string[] {
+  const reasons: string[] = conflictsFor(dish, limits).map((c) => c.message);
+  if (!restaurant.is_open) reasons.push('restaurant is closed');
+  if (restaurant.city !== user.city) reasons.push(`restaurant does not deliver to ${user.city}`);
+  return reasons;
 }
 
 function publicRestaurant(r: Restaurant, user: User) {

@@ -1,17 +1,30 @@
+import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { connectPglite } from '../src/db/db.ts';
+import { connectPglite, connectPostgres } from '../src/db/db.ts';
 import { setupDatabase } from '../src/db/setup.ts';
+import type { GoogleSignIn } from '../src/domain/google.ts';
 import { createApp } from '../src/http/app.ts';
 import { createServices } from '../src/services.ts';
 
-/** A real server on a free port with its own in-memory database. */
-export async function startApp() {
-  const db = await connectPglite();
+/** In memory by default. With TEST_DATABASE_URL, a new database on that Postgres server, as in production. */
+export async function testDatabase() {
+  const base = process.env.TEST_DATABASE_URL;
+  if (!base) return connectPglite();
+  const name = `twiggy_test_${randomBytes(6).toString('hex')}`;
+  const admin = connectPostgres(base);
+  await admin.exec(`CREATE DATABASE ${name}`);
+  await admin.close();
+  return connectPostgres(new URL(`/${name}`, base).href);
+}
+
+/** A real server on a free port with its own database. */
+export async function startApp(google?: GoogleSignIn) {
+  const db = await testDatabase();
   await setupDatabase(db);
   const services = createServices(db);
-  const server = createApp(services).listen(0);
+  const server = createApp(services, undefined, google).listen(0);
   await new Promise((resolve) => server.once('listening', resolve));
   const url = `http://localhost:${(server.address() as AddressInfo).port}`;
 
