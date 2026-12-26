@@ -11,7 +11,7 @@ let app: Awaited<ReturnType<typeof startApp>>;
 before(async () => { app = await startApp(); });
 after(() => app.stop());
 
-type Step = string | [name: string, args: object][];
+type Step = string | Error | [name: string, args: object][];
 /** Genie with a scripted model: these tests check what the code around the model allows. */
 async function chat(profile: Partial<ProfileInput>, steps: Step[]) {
   const user = await app.services.users.create({ diet: 'nonveg', allergens: [], city: 'Bengaluru', ...profile });
@@ -19,6 +19,7 @@ async function chat(profile: Partial<ProfileInput>, steps: Step[]) {
   const llm: Llm = async (_messages, tools, onText) => {
     seen.push(tools.map((t) => (t as { function: { name: string } }).function.name));
     const step = steps.shift() ?? 'ok';
+    if (step instanceof Error) throw step;
     if (typeof step === 'string') onText(step);
     return {
       text: typeof step === 'string' ? step : '', usage: { input: 1, output: 1 },
@@ -35,6 +36,18 @@ async function chat(profile: Partial<ProfileInput>, steps: Step[]) {
   return { say, orders, seen, user };
 }
 const addAndPreview = (quantity = 1): Step[] => [[['add_to_cart', { dish_id: 'D0001', quantity }], ['preview_order', {}]], 'Shall I order it?'];
+
+test('a model failure after the preview still lets the user answer it', async () => {
+  const { say, orders } = await chat({}, [addAndPreview()[0]!, new Error('rate limited')]);
+  const first = await say('masala dosa please');
+  assert.ok(first.events.some((e) => e.type === 'text' && /Reply "yes"/.test(e.delta)));
+  assert.equal(await orders(), 0);
+  await say('yes');
+  assert.equal(await orders(), 1);
+
+  const broken = await chat({}, [new Error('rate limited')]);
+  await assert.rejects(broken.say('masala dosa please'), /rate limited/);
+});
 
 test('orders only after a yes in a later message', async () => {
   const { say, orders, seen } = await chat({}, addAndPreview());

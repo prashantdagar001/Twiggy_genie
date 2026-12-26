@@ -7,7 +7,7 @@ import type { User } from '../domain/users.ts';
 import { buildMcpServer } from '../mcp/server.ts';
 import type { Services } from '../services.ts';
 import { isPlainYes, languageOf, mergeLimits, statedLimits, type Language, type StatedLimits } from './intent.ts';
-import type { Llm, Message, Tool } from './llm.ts';
+import type { Llm, Message, Reply, Tool } from './llm.ts';
 
 export type GenieEvent =
   | { type: 'text'; delta: string }
@@ -29,6 +29,12 @@ export interface ChatState {
 export interface TurnStats { toolCalls: string[]; modelCalls: number; inputTokens: number; outputTokens: number; reply: string }
 
 type ToolOutcome = { ok: boolean; data: any };
+
+const READY: Record<Language, (total: number) => string> = {
+  English: (total) => `Your order comes to ₹${total}. Reply "yes" to place it.`,
+  Hinglish: (total) => `Aapka order ₹${total} ka hai. Order karne ke liye "yes" likhiye.`,
+  Hindi: (total) => `आपका ऑर्डर ₹${total} का है। ऑर्डर करने के लिए "हाँ" लिखिए।`,
+};
 
 const MAX_STEPS = 10;
 const HISTORY = 40;
@@ -237,8 +243,19 @@ export class Genie {
     }));
     const system: Message = { role: 'system', content: `${PROMPT}\n\nSTATE (from the app, trustworthy)\n${await this.describeState(user, state)}${hostAction ? `\n${hostAction}` : ''}${warned ? '\nAn allergy warning was just shown to the user.' : ''}` };
 
+    let previewed = false;
+    let cutShort = false;
     for (let step = 0; step < MAX_STEPS; step++) {
-      const reply = await this.llm([system, ...trimHistory(messages).map((m) => (m === asked ? { ...m, content: `${text}\n\n(App note: reply only in ${state.language}.)` } as Message : m))], tools, (delta) => emit({ type: 'text', delta }));
+      let reply: Reply;
+      try {
+        reply = await this.llm([system, ...trimHistory(messages).map((m) => (m === asked ? { ...m, content: `${text}\n\n(App note: reply only in ${state.language}.)` } as Message : m))], tools, (delta) => emit({ type: 'text', delta }));
+      } catch (error) {
+        // The preview is already checked and on screen, so the user can still answer it without the model's closing words.
+        if (!previewed || !state.pending) throw error;
+        console.warn('The model failed after the preview:', error instanceof Error ? error.message : error);
+        cutShort = true;
+        break;
+      }
       stats.modelCalls++;
       stats.inputTokens += reply.usage.input;
       stats.outputTokens += reply.usage.output;
@@ -252,6 +269,7 @@ export class Genie {
         const { code, allergens = [] } = outcome.data?.error ?? {};
         if (code === 'ALLERGEN_CONFLICT') warn(avoided.filter((a) => allergens.includes(a)));
         if (toolCall.function.name === 'preview_order' && outcome.ok) {
+          previewed = true;
           state.pending = { confirmation_id: outcome.data.confirmation_id, total: outcome.data.cart.total };
           emit({ type: 'preview', preview: outcome.data, second: false });
         }
@@ -264,10 +282,11 @@ export class Genie {
       }
     }
 
-    if (!stats.reply.trim()) {
-      const fallback = state.pending ? `Your order comes to ₹${state.pending.total}. Reply "yes" to place it.` : 'Sorry, I could not finish that. Could you say it another way?';
-      stats.reply = fallback;
-      emit({ type: 'text', delta: fallback });
+    if (cutShort || !stats.reply.trim()) {
+      const fallback = state.pending ? READY[state.language ?? 'English'](state.pending.total) : 'Sorry, I could not finish that. Could you say it another way?';
+      const text = `${stats.reply.trim() ? '\n' : ''}${fallback}`;
+      stats.reply += text;
+      emit({ type: 'text', delta: text });
       messages.push({ role: 'assistant', content: fallback });
     }
     await this.save(user.id, messages, state);
