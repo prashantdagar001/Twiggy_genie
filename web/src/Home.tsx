@@ -27,13 +27,13 @@ type Page = 'home' | 'restaurants' | 'orders' | 'favourites' | 'feast';
 function moment(hour: number): { greeting: string; when: string; ideas: string[] } {
   if (hour >= 5 && hour < 11) return { greeting: 'Good morning', when: 'this morning?', ideas: ['Idli or dosa, quick', 'Breakfast under ₹250', 'Something mild, no dairy'] };
   if (hour >= 11 && hour < 16) return { greeting: 'Good afternoon', when: 'for lunch?', ideas: ['Lunch under ₹300 in 35 minutes', 'A healthy bowl', 'Something spicy for two'] };
-  if (hour >= 16 && hour < 19) return { greeting: 'Good evening', when: 'this evening?', ideas: ['Chaat under ₹250', 'Something sweet', 'Kuch teekha snack chahiye'] };
+  if (hour >= 16 && hour < 19) return { greeting: 'Good evening', when: 'this evening?', ideas: ['A snack under ₹250', 'Something sweet', 'Kuch teekha snack chahiye'] };
   if (hour >= 19 && hour < 23) return { greeting: 'Good evening', when: 'tonight?', ideas: ['Dinner for two under ₹700', 'Something spicy, no peanuts', 'Kuch halka khana hai'] };
   return { greeting: 'Up late', when: 'tonight?', ideas: ['Late snack under ₹250', 'Something sweet', 'The fastest thing you have'] };
 }
 
 /** An idea that suits the weather, shown before the others. */
-const WEATHER_IDEA: Record<string, string> = { rainy: 'Pav bhaji for a rainy day', hot: 'Something light for this heat', cold: 'Something warm for this cold' };
+const WEATHER_IDEA: Record<string, string> = { rainy: 'Something hot and spicy for a rainy day', hot: 'Something light for this heat', cold: 'Something warm for this cold', pleasant: 'Something top rated for this lovely weather' };
 
 /** Shows **bold** as bold; everything else stays plain text. */
 const Rich = ({ text }: { text: string }) =>
@@ -271,6 +271,7 @@ export function Home({ user, reviewProfile, onUser }: { user: User; reviewProfil
               <div className={entries.length ? 'hero small' : 'hero'}>
                 <h1>What sounds good <em>{when}</em></h1>
                 {!entries.length && <p>Tell me what you are craving and I will find something lovely.</p>}
+                {weather && <p className="weather">{weather.celsius}°C and {weather.feel} in {user.city}</p>}
                 <HeroBowl />
               </div>
               {!entries.length && starters.length > 0 && (
