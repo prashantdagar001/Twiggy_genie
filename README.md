@@ -1,5 +1,7 @@
 # Twiggy Genie
 
+**Live app: https://twiggy-genie-r5u9.onrender.com** (MCP endpoint: `https://twiggy-genie-r5u9.onrender.com/mcp`)
+
 Order food by chatting, in English, Hindi or Hinglish. Three pieces in one service:
 
 - **Commerce API**: 120 restaurants, 3,000 dishes, carts, orders and a delivery simulator.
