@@ -24,7 +24,19 @@ export const chatRoutes = (services: Services, llm: Llm | undefined) => (app: Ex
   app.post('/api/voice/speech', auth, voiceLimiter, async (req, res) => {
     const { text } = z.object({ text: z.string().trim().min(1).max(1000) }).parse(req.body);
     if (!voice.available) throw new DomainError('VOICE_NOT_CONFIGURED', 'Voice is not set up here.', {}, 503);
-    res.type('audio/wav').send(await voice.speech(text));
+    const stopped = new AbortController();
+    res.on('close', () => stopped.abort());
+    const sound = voice.speech(text, stopped.signal);
+    const first = await sound.next(); // before the headers, so that a failure is still a proper error
+    if (first.done) return;
+    res.set({ 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
+    res.write(first.value);
+    try {
+      for await (const piece of sound) res.write(piece);
+      res.end();
+    } catch {
+      res.destroy();
+    }
   });
 
   app.get('/api/chat', auth, async (_req, res) => {

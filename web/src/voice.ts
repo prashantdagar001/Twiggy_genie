@@ -122,6 +122,7 @@ export function useMicrophone(handlers: Omit<Handlers, 'onEnd'>) {
   const toggle = () => {
     if (stop.current) return stop.current();
     hush(); // Genie must not hear itself, least of all say "yes"
+    wakeSpeaker();
     setListening(true);
     stop.current = listen({
       onWords: (words) => latest.current.onWords(words),
@@ -136,51 +137,60 @@ export function useMicrophone(handlers: Omit<Handlers, 'onEnd'>) {
   return { listening, toggle };
 }
 
-const canSpeak = 'speechSynthesis' in window;
-const HINDI = /[\u0900-\u097F]|\b(?:aapka|aapke|aapne|aap|hai|hain|nahi|kya|karne|liye|haan|lagbhag)\b/i;
-let playing: HTMLAudioElement | null = null;
-let turn = 0;
+const SOUND_RATE = 24_000;
+let speaker: AudioContext | null = null;
+let speaking: AbortController | null = null;
+let pieces: AudioBufferSourceNode[] = [];
+
+/** Browsers allow sound only after a tap, so the tap on the microphone prepares it. */
+function wakeSpeaker(): AudioContext {
+  speaker ??= new AudioContext();
+  if (speaker.state !== 'running') void speaker.resume();
+  return speaker;
+}
 
 /** Stops whatever is being read aloud. */
 export function hush() {
-  turn++;
-  if (canSpeak) speechSynthesis.cancel();
-  playing?.pause();
-  playing = null;
+  speaking?.abort();
+  speaking = null;
+  pieces.forEach((piece) => piece.stop());
+  pieces = [];
 }
 
-/** Some browsers list voices that end at once without a sound, so only a real start counts. */
-let silentVoices = false;
-function sayWith(voice: SpeechSynthesisVoice, words: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const utterance = new SpeechSynthesisUtterance(words);
-    utterance.voice = voice;
-    utterance.lang = voice.lang;
-    utterance.onstart = () => resolve(true);
-    utterance.onend = utterance.onerror = () => resolve(false); // ignored when it has started
-    setTimeout(() => resolve(false), 1500);
-    speechSynthesis.speak(utterance);
-  });
-}
-
-/** Reads a reply aloud, with the browser's own voice when it has a working one for the language and with Gemini's otherwise. */
+/** Reads a reply aloud in Genie's one voice, on every device and in every language. It starts with the first sound that arrives. */
 export async function speak(text: string): Promise<void> {
   hush();
-  const mine = turn;
+  const mine = speaking = new AbortController();
   const words = text.replace(/[*_`#]/g, '').replace(/^\s*[-•]\s*/gm, '').replace(/₹\s*(\d[\d,]*\d|\d)/g, '$1 rupees').replace(/\bTWG-\w+/g, '').trim();
-  const voices = canSpeak && !silentVoices ? speechSynthesis.getVoices() : [];
-  const voice = HINDI.test(words) ? voices.find((v) => v.lang.startsWith('hi')) : voices.find((v) => /^en.IN$/.test(v.lang)) ?? voices.find((v) => v.lang.startsWith('en'));
-  if (voice) {
-    if (await sayWith(voice, words)) return;
-    if (mine !== turn) return; // stopped by the person, not broken
-    silentVoices = true;
-    speechSynthesis.cancel();
+  try {
+    const res = await fetch('/api/voice/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: words.slice(0, 1000) }), signal: mine.signal });
+    if (!res.ok) throw new Error();
+    const out = wakeSpeaker();
+    const reader = res.body!.getReader();
+    let at = 0;
+    let rest = new Uint8Array(0);
+    for (let { done, value } = await reader.read(); !done; { done, value } = await reader.read()) {
+      if (mine.signal.aborted) return;
+      const bytes = new Uint8Array(rest.length + value!.length);
+      bytes.set(rest);
+      bytes.set(value!, rest.length);
+      const samples = bytes.length >> 1; // a network piece can end in the middle of a sample
+      rest = bytes.slice(samples * 2);
+      if (!samples) continue;
+      const view = new DataView(bytes.buffer);
+      const buffer = out.createBuffer(1, samples, SOUND_RATE);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < samples; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
+      const piece = out.createBufferSource();
+      piece.buffer = buffer;
+      piece.connect(out.destination);
+      piece.onended = () => { pieces = pieces.filter((p) => p !== piece); };
+      at = Math.max(at, out.currentTime + 0.12); // a short lead hides uneven arrival
+      piece.start(at);
+      at += buffer.duration;
+      pieces.push(piece);
+    }
+  } catch {
+    if (!mine.signal.aborted) throw new Error('I could not read that aloud just now, but the answer is above.');
   }
-  const res = await fetch('/api/voice/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: words.slice(0, 1000) }) });
-  if (!res.ok) throw new Error('I could not read that aloud just now, but the answer is above.');
-  const url = URL.createObjectURL(await res.blob());
-  if (mine !== turn) return URL.revokeObjectURL(url); // the person has moved on
-  playing = new Audio(url);
-  playing.onended = () => URL.revokeObjectURL(url);
-  await playing.play();
 }
