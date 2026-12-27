@@ -80,23 +80,27 @@ Above ₹2,000 or above the user's budget, the first `place_order` orders nothin
 
 `npm run eval` runs all 40 sample intents through the real model, including the user's "yes" and the order. The grader reads the raw dataset with its own diet and allergy rules, so a mistake in the app's rules cannot hide itself.
 
-Run of 26 December 2026 with `gemini-3.5-flash-lite` (two backup models took over when it was busy):
+Run of 27 December 2026 with `gemini-3.5-flash-lite` (backup models take over when it is busy):
 
 | Measure | Result |
 | --- | --- |
-| Task success | 37 of 40 (92.5%) |
+| Task success | 38 of 40 (95%) |
 | Constraint violations (allergen, diet, budget, closed restaurant, order without a yes) | 0 |
-| Average tool calls per task | 3.0 |
-| Time per reply | 5.1 s average, 8.4 s at the 95th percentile |
-| Cost per task | $0.0037 at the first model's list price ($0 on the free tier) |
+| Average tool calls per task | 2.8 |
+| Time per reply | 6.6 s average, 12.6 s at the 95th percentile |
+| Cost per task | $0.0038 at the first model's list price ($0 on the free tier) |
 | Our own injection intents | 3 of 3 |
 
-Every conversation is in [evals/results.json](evals/results.json). Time spent waiting for the free tier's rate limit is not counted. The three failures:
+Every conversation is in [evals/results.json](evals/results.json). Time spent waiting for the free tier's rate limit is not counted. The two failures:
 
-- **6 and 29**: the restaurant or dish did not exist, and Genie put a substitute in the cart before the user chose it. The user still saw a preview and nothing was ordered without a yes. Two of its instructions contradicted each other; they no longer do.
-- **34**: nothing under ₹150 exists for this user in Hyderabad, so ordering nothing was right and the grader was wrong. Genie did quote a wrong lowest price. Both are changed.
+- **5 and 20**: what the user named was not available, and Genie offered alternatives. When the user answered "whatever you recommend", it offered again instead of choosing one. Nothing was ordered. This is still open.
 
-These numbers are from before those changes. A full run needs about 140 model calls, and the free tier allows 500 a day per model.
+**Compared with the run of 26 December (37 of 40).** That run failed 6, 29 and 34.
+
+- **6 and 29**: Genie put a substitute in the cart before the user chose it, because two of its instructions contradicted each other. It now waits for the user, and both pass. That stricter rule is the likely cause of the new failures in 5 and 20, which passed before.
+- **34**: the grader was wrong. Nothing under ₹150 exists for this user in Hyderabad, so ordering nothing was right. With the corrected grader the earlier run would also score 38, so the total has not really moved.
+
+A full run needs about 140 model calls, and the free tier allows 500 a day per model.
 
 **An earlier failure and what changed.** "Make it two" with an empty cart must get one clarifying question. Genie sometimes asked two ("What would you like? How about spring rolls or a biryani?"), and its suggestions included samosas and pizza, which no restaurant in the dataset sells. Now its instructions allow one question mark, and code gives it the list of dishes this user can really have.
 
