@@ -120,7 +120,7 @@ The tests cover search, delivery time, every allergen and diet, confirmations (i
 - Streaming replies with a readable list of tool calls
 - "Your usual", learned from past orders
 - Live order tracking in the chat
-- Voice in and out
+- Voice in and out: a spoken order gets a spoken reply, in one voice on every device
 - Hindi and Hinglish
 - Group orders: friends add dishes from a link, each with their own diet and allergies
 - Suggestions based on the time of day and the weather

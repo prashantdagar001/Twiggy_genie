@@ -70,7 +70,7 @@ This choice is the model's, guided by its instructions and measured by the evals
 
 ## Bonus features
 
-- **Voice.** The browser streams speech to Gemini with a short-lived token from the server, so the API key never reaches the browser. The text then takes the same path as a typed message.
+- **Voice.** The browser streams speech to Gemini with a short-lived token from the server, so the API key never reaches the browser. The text then takes the same path as a typed message. Replies to spoken messages are read aloud in one Gemini voice, streamed through the server so that sound starts before the whole recording is made. When one voice model reaches its limit, the next one continues in the same voice; when all have, the user still has the text.
 - **Hinglish and Hindi.** Hindi script is turned into Latin letters before code looks for a yes, a limit or an allergy, so the guardrails work in both.
 - **Group orders.** Friends join from a link with their own diet and allergens, checked per person. A friend's change makes the host's earlier preview useless. Only the host can order.
 - **Time and weather.** The server looks up the weather of the city centre, never the user's address.
