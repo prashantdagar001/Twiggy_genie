@@ -16,6 +16,10 @@ const llm = createLlm();
 if (!llm) console.warn('Genie is off: set LLM_API_KEY and LLM_MODEL. The API and MCP server work without them.');
 const server = createApp(services, chatRoutes(services, llm), config.googleClientId ? createGoogleSignIn(config.googleClientId) : undefined).listen(config.port, () => console.log(`Twiggy is listening on http://localhost:${config.port}`));
 
+// Render's proxy reuses idle connections. Node closes them after 5 seconds by default, which shows up as random 502 errors.
+server.keepAliveTimeout = 120_000;
+server.headersTimeout = 125_000;
+
 const shutdown = () => {
   stopSimulator();
   server.close(() => void db.close().then(() => process.exit(0)));

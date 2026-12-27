@@ -14,7 +14,9 @@ export interface Db {
 
 export function connectPostgres(url: string): Db {
   const pool = new pg.Pool({ connectionString: url, max: 10 });
-  pool.on('error', (error) => console.error('Idle Postgres client failed:', error.message));
+  // Without a listener on the client itself, losing a connection during a transaction would stop the whole server.
+  pool.on('connect', (client) => void client.on('error', (error) => console.error('Postgres connection lost:', error.message)));
+  pool.on('error', () => {}); // the same loss while idle, already logged above
   return {
     query: async <T>(sql: string, params: unknown[] = []) => (await pool.query(sql, params)).rows as T[],
     async tx(fn) {
